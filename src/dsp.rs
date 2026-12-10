@@ -528,31 +528,62 @@ pub fn is_pid_alive(pid: u32) -> bool {
     true
 }
 
-fn pid_matches_cmdline(pid: u32, expected_cmds: &[&str]) -> bool {
+fn pid_matches_cmdline(pid: u32, program: &str) -> bool {
     if !is_pid_alive(pid) {
         return false;
     }
     let Ok(cmdline) = fs::read(format!("/proc/{}/cmdline", pid)) else {
         return false;
     };
-    let text = String::from_utf8_lossy(&cmdline).replace('\0', " ");
-    expected_cmds.iter().any(|cmd| text.contains(cmd))
+    let Ok(executable) = fs::read_link(format!("/proc/{pid}/exe")) else {
+        return false;
+    };
+    executable.file_name().is_some_and(|name| name == program)
+        && matches_managed_args(program, &cmdline)
 }
 
-fn read_validated_pid(pid_file: &Path, expected_cmds: &[&str]) -> Option<u32> {
+fn matches_managed_args(program: &str, cmdline: &[u8]) -> bool {
+    let args: Vec<_> = cmdline.split(|&byte| byte == 0).skip(1).collect();
+    match program {
+        "pipewire" => {
+            use std::os::unix::ffi::OsStrExt;
+            let config = get_filter_conf_file();
+            args.windows(2)
+                .any(|pair| pair == [b"-c".as_slice(), config.as_os_str().as_bytes()])
+        }
+        "pw-loopback" => args
+            .windows(2)
+            .any(|pair| pair == [b"-C".as_slice(), b"micctl_source"]),
+        "mpv" => args.contains(&b"--audio-device=pulse/micctl_soundboard".as_slice()),
+        _ => false,
+    }
+}
+
+// Recover managed helpers left behind without a PID file.
+fn stop_orphans(program: &str) {
+    if let Ok(entries) = fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            if let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse().ok()) {
+                send_signal_if_valid(pid, program, libc::SIGTERM);
+            }
+        }
+    }
+}
+
+fn read_validated_pid(pid_file: &Path, program: &str) -> Option<u32> {
     let content = fs::read_to_string(pid_file).ok()?;
     let pid = content.trim().parse::<u32>().ok()?;
-    if pid_matches_cmdline(pid, expected_cmds) {
+    if pid_matches_cmdline(pid, program) {
         Some(pid)
     } else {
         None
     }
 }
 
-fn send_signal_if_valid(pid: u32, expected_cmds: &[&str], sig: libc::c_int) -> bool {
-    if pid_matches_cmdline(pid, expected_cmds) {
+fn send_signal_if_valid(pid: u32, program: &str, sig: libc::c_int) -> bool {
+    if pid_matches_cmdline(pid, program) {
         // SAFETY: `pid` is validated to be in `2..=i32::MAX` and its `/proc/<pid>/cmdline`
-        // matches `expected_cmds`, so it cannot target PID 0, -1, or an unrelated process.
+        // and the executable/arguments identify the managed helper.
         unsafe { libc::kill(pid as i32, sig) == 0 }
     } else {
         false
@@ -581,7 +612,7 @@ pub fn is_daemon_running() -> bool {
     if !pid_file.exists() {
         return false;
     }
-    if read_validated_pid(&pid_file, &["pipewire"]).is_some() {
+    if read_validated_pid(&pid_file, "pipewire").is_some() {
         return true;
     }
     let _ = fs::remove_file(pid_file);
@@ -593,7 +624,7 @@ pub fn get_daemon_pid() -> Option<u32> {
     if !pid_file.exists() {
         return None;
     }
-    if let Some(pid) = read_validated_pid(&pid_file, &["pipewire"]) {
+    if let Some(pid) = read_validated_pid(&pid_file, "pipewire") {
         return Some(pid);
     }
     let _ = fs::remove_file(pid_file);
@@ -767,17 +798,13 @@ pub fn play_audio_to_mic(file_path: &Path, volume: u32) -> bool {
 pub fn stop_audio_playback() -> bool {
     let pid_file = get_playback_pid_file();
     if pid_file.exists() {
-        if let Some(pid) = read_validated_pid(&pid_file, &["mpv"]) {
-            send_signal_if_valid(pid, &["mpv"], libc::SIGTERM);
+        if let Some(pid) = read_validated_pid(&pid_file, "mpv") {
+            send_signal_if_valid(pid, "mpv", libc::SIGTERM);
         }
         let _ = fs::remove_file(&pid_file);
     }
 
-    let _ = Command::new("pkill")
-        .args(["-f", "mpv.*micctl_soundboard"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    stop_orphans("mpv");
 
     true
 }
@@ -787,7 +814,7 @@ pub fn is_audio_playing() -> bool {
     if !pid_file.exists() {
         return false;
     }
-    if read_validated_pid(&pid_file, &["mpv"]).is_some() {
+    if read_validated_pid(&pid_file, "mpv").is_some() {
         return true;
     }
     let _ = fs::remove_file(pid_file);
@@ -853,7 +880,7 @@ pub fn start_daemon(state: &State) -> bool {
 pub fn stop_daemon() -> bool {
     invalidate_cached_node_id();
     if let Some(pid) = get_daemon_pid() {
-        send_signal_if_valid(pid, &["pipewire"], libc::SIGTERM);
+        send_signal_if_valid(pid, "pipewire", libc::SIGTERM);
         for _ in 0..15 {
             if !is_pid_alive(pid) {
                 break;
@@ -861,15 +888,11 @@ pub fn stop_daemon() -> bool {
             thread::sleep(Duration::from_millis(50));
         }
         if is_pid_alive(pid) {
-            send_signal_if_valid(pid, &["pipewire"], libc::SIGKILL);
+            send_signal_if_valid(pid, "pipewire", libc::SIGKILL);
         }
         let _ = fs::remove_file(get_daemon_pid_file());
     }
-    let _ = Command::new("pkill")
-        .args(["-f", "pipewire.*micctl/filter-chain\\.conf"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    stop_orphans("pipewire");
 
     stop_monitoring();
     stop_audio_playback();
@@ -887,7 +910,7 @@ pub fn is_monitoring() -> bool {
     if !pid_file.exists() {
         return false;
     }
-    if read_validated_pid(&pid_file, &["pw-loopback"]).is_some() {
+    if read_validated_pid(&pid_file, "pw-loopback").is_some() {
         return true;
     }
     let _ = fs::remove_file(pid_file);
@@ -920,16 +943,12 @@ pub fn start_monitoring() -> bool {
 pub fn stop_monitoring() -> bool {
     let pid_file = get_monitor_pid_file();
     if pid_file.exists() {
-        if let Some(pid) = read_validated_pid(&pid_file, &["pw-loopback"]) {
-            send_signal_if_valid(pid, &["pw-loopback"], libc::SIGTERM);
+        if let Some(pid) = read_validated_pid(&pid_file, "pw-loopback") {
+            send_signal_if_valid(pid, "pw-loopback", libc::SIGTERM);
         }
         let _ = fs::remove_file(&pid_file);
     }
-    let _ = Command::new("pkill")
-        .args(["-f", "pw-loopback.*micctl_source"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    stop_orphans("pw-loopback");
     true
 }
 
@@ -992,18 +1011,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn helper_args_require_exact_routing() {
+        assert!(!matches_managed_args(
+            "mpv",
+            b"mpv\0movie-with-micctl_soundboard\0"
+        ));
+        assert!(matches_managed_args(
+            "mpv",
+            b"mpv\0--audio-device=pulse/micctl_soundboard\0sound.wav\0"
+        ));
+        assert!(!matches_managed_args("pipewire", b"pipewire\0"));
+        assert!(!matches_managed_args(
+            "pw-loopback",
+            b"pw-loopback\0-C\0other_micctl_source\0"
+        ));
+    }
+
+    #[test]
     fn pid_validation_rejects_invalid_and_mismatched() {
         assert!(!is_pid_alive(0));
         assert!(!is_pid_alive(1));
         assert!(!is_pid_alive(u32::MAX));
         assert!(!is_pid_alive(i32::MAX as u32 + 1));
-        assert!(!pid_matches_cmdline(0, &["pipewire"]));
-        assert!(!pid_matches_cmdline(1, &["init"]));
+        assert!(!pid_matches_cmdline(0, "pipewire"));
+        assert!(!pid_matches_cmdline(1, "init"));
 
         let self_pid = std::process::id();
         assert!(!pid_matches_cmdline(
             self_pid,
-            &["definitely-not-this-test-binary-xyz"]
+            "definitely-not-this-test-binary-xyz"
         ));
     }
 }
