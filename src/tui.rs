@@ -980,9 +980,9 @@ pub fn run_tui() {
                             let flag = Arc::clone(&test_recording);
                             thread::spawn(move || {
                                 let test_wav = dsp::test_wav_path();
-                                let test_wav_str = test_wav.to_string_lossy().into_owned();
                                 let rec = Command::new("pw-record")
-                                    .args(["--target", "micctl_source", &test_wav_str])
+                                    .args(["--target", "micctl_source"])
+                                    .arg(&test_wav)
                                     .stdout(Stdio::null())
                                     .stderr(Stdio::null())
                                     .spawn();

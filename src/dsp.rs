@@ -1,8 +1,11 @@
+use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
-use std::path::Path;
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
@@ -13,6 +16,20 @@ use crate::state::{
 };
 
 static CACHED_NODE_ID: AtomicU32 = AtomicU32::new(0);
+static MANAGED_CHILDREN: Mutex<Vec<Child>> = Mutex::new(Vec::new());
+
+fn reap_finished_children() {
+    if let Ok(mut children) = MANAGED_CHILDREN.lock() {
+        children.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+    }
+}
+
+fn track_child(child: Child) {
+    if let Ok(mut children) = MANAGED_CHILDREN.lock() {
+        children.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
+        children.push(child);
+    }
+}
 
 const RNNOISE_CANDIDATE_PATHS: &[&str] = &[
     "/usr/lib/ladspa/librnnoise_ladspa.so",
@@ -600,14 +617,26 @@ pub fn stop_child_gracefully(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
-pub fn test_wav_path() -> std::path::PathBuf {
-    let dir = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+fn resolve_test_wav_dir(runtime_dir: Option<OsString>, fallback_dir: PathBuf) -> PathBuf {
+    if let Some(dir) = runtime_dir.filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true).mode(0o700);
+    let _ = builder.create(&fallback_dir);
+    fallback_dir
+}
+
+pub fn test_wav_path() -> PathBuf {
+    let fallback = directories::BaseDirs::new()
+        .map(|d| d.cache_dir().join("micctl"))
+        .unwrap_or_else(crate::state::get_config_dir);
+    let dir = resolve_test_wav_dir(std::env::var_os("XDG_RUNTIME_DIR"), fallback);
     dir.join(format!("micctl_test_{}.wav", std::process::id()))
 }
 
 pub fn is_daemon_running() -> bool {
+    reap_finished_children();
     let pid_file = get_daemon_pid_file();
     if !pid_file.exists() {
         return false;
@@ -775,8 +804,8 @@ pub fn play_audio_to_mic(file_path: &Path, volume: u32) -> bool {
         "--no-video",
         "--audio-device=pulse/micctl_soundboard",
         &format!("--volume={}", volume.clamp(10, 150)),
-        p.to_str().unwrap_or_default(),
-    ]);
+    ])
+    .arg(&p);
     cmd.stdout(Stdio::null());
     cmd.stderr(Stdio::null());
     unsafe {
@@ -788,6 +817,7 @@ pub fn play_audio_to_mic(file_path: &Path, volume: u32) -> bool {
 
     if let Ok(child_proc) = cmd.spawn() {
         let pid = child_proc.id();
+        track_child(child_proc);
         let _ = fs::write(get_playback_pid_file(), pid.to_string());
         true
     } else {
@@ -805,11 +835,13 @@ pub fn stop_audio_playback() -> bool {
     }
 
     stop_orphans("mpv");
+    reap_finished_children();
 
     true
 }
 
 pub fn is_audio_playing() -> bool {
+    reap_finished_children();
     let pid_file = get_playback_pid_file();
     if !pid_file.exists() {
         return false;
@@ -843,7 +875,7 @@ pub fn start_daemon(state: &State) -> bool {
 
     let conf_path = get_filter_conf_file();
     let mut cmd = Command::new("pipewire");
-    cmd.args(["-c", conf_path.to_str().unwrap_or_default()]);
+    cmd.arg("-c").arg(&conf_path);
     cmd.stdout(Stdio::null());
     cmd.stderr(Stdio::null());
     unsafe {
@@ -855,6 +887,7 @@ pub fn start_daemon(state: &State) -> bool {
 
     if let Ok(proc) = cmd.spawn() {
         let pid = proc.id();
+        track_child(proc);
         let _ = fs::write(get_daemon_pid_file(), pid.to_string());
 
         // Wait until micctl_source appears in pactl list sources
@@ -896,6 +929,7 @@ pub fn stop_daemon() -> bool {
 
     stop_monitoring();
     stop_audio_playback();
+    reap_finished_children();
     true
 }
 
@@ -906,6 +940,7 @@ pub fn restart_daemon(state: &State) -> bool {
 }
 
 pub fn is_monitoring() -> bool {
+    reap_finished_children();
     let pid_file = get_monitor_pid_file();
     if !pid_file.exists() {
         return false;
@@ -933,7 +968,9 @@ pub fn start_monitoring() -> bool {
     }
 
     if let Ok(proc) = cmd.spawn() {
-        let _ = fs::write(get_monitor_pid_file(), proc.id().to_string());
+        let pid = proc.id();
+        track_child(proc);
+        let _ = fs::write(get_monitor_pid_file(), pid.to_string());
         true
     } else {
         false
@@ -949,6 +986,7 @@ pub fn stop_monitoring() -> bool {
         let _ = fs::remove_file(&pid_file);
     }
     stop_orphans("pw-loopback");
+    reap_finished_children();
     true
 }
 
@@ -960,31 +998,119 @@ pub fn is_systemd_enabled() -> bool {
         .unwrap_or(false)
 }
 
-pub fn ensure_systemd_service_file() -> std::io::Result<()> {
-    let svc_file = get_systemd_service_file();
-    if let Some(parent) = svc_file.parent() {
-        fs::create_dir_all(parent)?;
+/// Quotes and escapes an argument for a systemd `ExecStart=` command line.
+///
+/// Follows `systemd.syntax(7)` / `systemd.service(5)` rules:
+/// `%` is doubled to avoid specifier expansion, `$` is doubled to avoid
+/// environment variable expansion, and quotes/backslashes/control characters
+/// are C-escaped inside double quotes.
+pub(crate) fn quote_systemd_arg(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    for ch in arg.chars() {
+        match ch {
+            '\\' => out.push_str(r"\\"),
+            '"' => out.push_str(r#"\""#),
+            '\n' => out.push_str(r"\n"),
+            '\r' => out.push_str(r"\r"),
+            '\t' => out.push_str(r"\t"),
+            '%' => out.push_str("%%"),
+            '$' => out.push_str("$$"),
+            other => out.push(other),
+        }
     }
-    if !svc_file.exists() {
-        let conf_path = get_filter_conf_file();
-        let content = format!(
-            r#"[Unit]
+    out.push('"');
+    out
+}
+
+fn format_systemd_exec_path(path: &str) -> String {
+    let is_simple = !path.is_empty()
+        && path.starts_with('/')
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'.' | b'+'));
+    if is_simple {
+        path.to_string()
+    } else {
+        quote_systemd_arg(path)
+    }
+}
+
+fn resolve_executable_in_path(program: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
+    let path_var = path_var?;
+    for dir in std::env::split_paths(path_var) {
+        if !dir.is_absolute() {
+            continue;
+        }
+        let candidate = dir.join(program);
+        if let Ok(meta) = fs::metadata(&candidate) {
+            if meta.is_file() && (meta.permissions().mode() & 0o111 != 0) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+pub fn find_pipewire_binary() -> PathBuf {
+    resolve_executable_in_path("pipewire", std::env::var_os("PATH").as_deref())
+        .unwrap_or_else(|| PathBuf::from("/usr/bin/pipewire"))
+}
+
+pub(crate) fn render_systemd_service(
+    pipewire_bin: &Path,
+    conf_path: &Path,
+) -> std::io::Result<String> {
+    let pipewire_str = pipewire_bin.to_str().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "pipewire yolu geçerli UTF-8 değil",
+        )
+    })?;
+    let conf_str = conf_path.to_str().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "yapılandırma yolu geçerli UTF-8 değil",
+        )
+    })?;
+
+    Ok(format!(
+        r#"[Unit]
 Description=micctl Microphone DSP Filter Chain Service
 After=pipewire.service
 PartOf=pipewire.service
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/pipewire -c {}
+ExecStart={} -c {}
 Restart=on-failure
 RestartSec=1
 
 [Install]
 WantedBy=pipewire.service
 "#,
-            conf_path.display()
-        );
-        fs::write(svc_file, content)?;
+        format_systemd_exec_path(pipewire_str),
+        quote_systemd_arg(conf_str)
+    ))
+}
+
+fn write_unit_if_changed(svc_file: &Path, content: &str) -> std::io::Result<bool> {
+    if let Some(parent) = svc_file.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if fs::read_to_string(svc_file).ok().as_deref() == Some(content) {
+        return Ok(false);
+    }
+    fs::write(svc_file, content)?;
+    Ok(true)
+}
+
+pub fn ensure_systemd_service_file() -> std::io::Result<()> {
+    let svc_file = get_systemd_service_file();
+    let pipewire_bin = find_pipewire_binary();
+    let conf_path = get_filter_conf_file();
+    let content = render_systemd_service(&pipewire_bin, &conf_path)?;
+    if write_unit_if_changed(&svc_file, &content)? {
         let _ = Command::new("systemctl")
             .args(["--user", "daemon-reload"])
             .status();
@@ -1041,5 +1167,159 @@ mod tests {
             self_pid,
             "definitely-not-this-test-binary-xyz"
         ));
+    }
+
+    #[test]
+    fn systemd_unit_quotes_spaces_and_special_chars() {
+        let bin = Path::new("/usr/bin/pipewire");
+        let conf = Path::new("/home/alice/My Config/100% $HOME \"a\"\\b/filter-chain.conf");
+        let unit = render_systemd_service(bin, conf).expect("unit should render");
+
+        assert!(unit.contains(
+            r#"ExecStart=/usr/bin/pipewire -c "/home/alice/My Config/100%% $$HOME \"a\"\\b/filter-chain.conf""#
+        ));
+        assert!(unit.contains("WantedBy=pipewire.service"));
+    }
+
+    #[test]
+    fn systemd_unit_quotes_pipewire_binary_with_spaces() {
+        let bin = Path::new("/opt/my pipewire/bin/pipewire");
+        let conf = Path::new("/home/alice/.config/micctl/filter-chain.conf");
+        let unit = render_systemd_service(bin, conf).expect("unit should render");
+
+        assert!(unit.contains(
+            r#"ExecStart="/opt/my pipewire/bin/pipewire" -c "/home/alice/.config/micctl/filter-chain.conf""#
+        ));
+    }
+
+    #[test]
+    fn systemd_unit_rejects_non_utf8_paths() {
+        use std::os::unix::ffi::OsStrExt;
+        let bad = Path::new(OsStr::from_bytes(b"/tmp/bad\xff/filter-chain.conf"));
+        assert!(render_systemd_service(Path::new("/usr/bin/pipewire"), bad).is_err());
+    }
+
+    #[test]
+    fn systemd_unit_rewrites_only_when_content_differs() {
+        let base = std::env::temp_dir().join(format!(
+            "micctl_unit_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        let svc_file = base.join("systemd").join("user").join("micctl.service");
+
+        let first = render_systemd_service(
+            Path::new("/usr/bin/pipewire"),
+            Path::new("/home/alice/My Config/micctl/filter-chain.conf"),
+        )
+        .expect("render");
+        assert!(write_unit_if_changed(&svc_file, &first).expect("write initial"));
+        assert_eq!(fs::read_to_string(&svc_file).expect("read"), first);
+
+        // Identical content should not trigger rewrite.
+        assert!(!write_unit_if_changed(&svc_file, &first).expect("skip identical"));
+
+        // Updated content should overwrite stale unit.
+        let updated = render_systemd_service(
+            Path::new("/usr/local/bin/pipewire"),
+            Path::new("/home/alice/New Config/micctl/filter-chain.conf"),
+        )
+        .expect("render updated");
+        assert!(write_unit_if_changed(&svc_file, &updated).expect("rewrite changed"));
+        assert_eq!(
+            fs::read_to_string(&svc_file).expect("read updated"),
+            updated
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_executable_finds_executable_in_path() {
+        let base = std::env::temp_dir().join(format!(
+            "micctl_path_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        let non_exec_dir = base.join("noexec");
+        let exec_dir = base.join("bin");
+        fs::create_dir_all(&non_exec_dir).expect("mkdir noexec");
+        fs::create_dir_all(&exec_dir).expect("mkdir bin");
+
+        let non_exec_bin = non_exec_dir.join("pipewire");
+        fs::write(&non_exec_bin, b"not executable").expect("write non_exec");
+        fs::set_permissions(&non_exec_bin, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+
+        let exec_bin = exec_dir.join("pipewire");
+        fs::write(&exec_bin, b"#!/bin/sh\n").expect("write exec");
+        fs::set_permissions(&exec_bin, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+
+        let path_env = std::env::join_paths([Path::new("relative/dir"), &non_exec_dir, &exec_dir])
+            .expect("join PATH");
+        assert_eq!(
+            resolve_executable_in_path("pipewire", Some(path_env.as_os_str())),
+            Some(exec_bin)
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_wav_dir_prefers_xdg_runtime_and_avoids_tmp_fallback() {
+        let base = std::env::temp_dir().join(format!(
+            "micctl_wav_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        let fallback = base.join("cache").join("micctl");
+
+        assert_eq!(
+            resolve_test_wav_dir(Some(OsString::from("/run/user/1000")), fallback.clone()),
+            PathBuf::from("/run/user/1000")
+        );
+
+        // Empty or missing XDG_RUNTIME_DIR uses user-private fallback directory.
+        let resolved = resolve_test_wav_dir(Some(OsString::new()), fallback.clone());
+        assert_eq!(resolved, fallback);
+        assert!(resolved.is_dir());
+        let mode = fs::metadata(&resolved)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn tracked_children_are_reaped_after_exit() {
+        let child = Command::new("/bin/true")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn /bin/true");
+        let pid = child.id();
+        track_child(child);
+
+        let mut reaped = false;
+        for _ in 0..50 {
+            reap_finished_children();
+            if !Path::new(&format!("/proc/{pid}")).exists() {
+                reaped = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(reaped, "child process {pid} should be reaped cleanly");
     }
 }
